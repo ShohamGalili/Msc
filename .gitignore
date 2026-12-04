@@ -191,3 +191,9 @@ pyrightconfig.json
 **/.virtual_documents/
 output.txt
 poetry.lock
+
+# map / scenario / trajectory data: kept locally only, not in git
+# (MovingAI maps & scenarios: https://movingai.com/benchmarks/mapf/index.html)
+assets/**/*.map
+assets/**/*.scen
+assets/**/*.pkl

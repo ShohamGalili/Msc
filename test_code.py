@@ -1,644 +1,353 @@
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+
 import numpy as np
-import random
-import pickle
-import re
-from pathlib import Path
-from pycam import LaCAM, get_grid, get_scenario
-from pycam.mapf_utils import Config
+from loguru import logger
 
-# --- PART 1: GRID UTILITIES ---
+from .dist_table import DistTable
+from .mapf_utils import Config, Configs, Coord, Deadline, Grid, get_neighbors
+from .pibt import PIBT
 
-def get_neighbors(grid, pos):
-    """
-    Finds valid neighbors in the 2D boolean numpy array.
-    grid[y, x] -> True: available, False: obstacle.
-    Includes the option to stay in place (0, 0).
-    """
-    y, x = pos
-    height, width = grid.shape
-    neighbors = []
-    
-    # 4-connected movement (Up, Down, Left, Right) + Staying in place
-    for dy, dx in [(0, 1), (0, -1), (1, 0), (-1, 0), (0, 0)]:
-        ny, nx = y + dy, x + dx
-        
-        # Check boundaries and if cell is passable
-        if 0 <= ny < height and 0 <= nx < width:
-            if grid[ny, nx]:
-                neighbors.append((ny, nx))
-    return neighbors
-
-# --- PART 2: TARGET TRAJECTORY GENERATOR (Mini-PIBT Logic) ---
-
-def generate_moving_targets(grid, initial_goals, steps=10000):
-    num_agents = len(initial_goals.positions)
-    current_positions = list(initial_goals.positions)
-    trajectory = [tuple(current_positions)]
-
-    for t in range(steps):
-        # אתחול לכל צעד זמן
-        next_positions = [None] * num_agents
-        occupied_now = set() # משבצות שכבר שוריינו לצעד הבא
-
-        # קביעת סדר עדיפויות רנדומלי לצעד הנוכחי
-        priorities = list(range(num_agents))
-        random.shuffle(priorities)
-
-        # פונקציה רקורסיבית פנימית לפי אלגוריתם PIBT
-        def pibt(i):
-            curr_pos = current_positions[i]
-            neighbors = get_neighbors(grid, curr_pos)
-            random.shuffle(neighbors) # רנדומליות בתנועת המטרות
-
-            for n in neighbors:
-                if n in occupied_now:
-                    continue
-                
-                # מניעת Edge Collision (החלפה)
-                # אם מישהו כבר בחר לנוע למיקום הנוכחי שלי מהמיקום שאני רוצה (n)
-                skip = False
-                for j in range(num_agents):
-                    if next_positions[j] == curr_pos and current_positions[j] == n:
-                        skip = True
-                        break
-                if skip: continue
-
-                # שריון זמני של המקום
-                next_positions[i] = n
-                occupied_now.add(n)
-
-                # בדיקה אם יש שם סוכן אחר שצריך "לדחוף"
-                # מחפשים סוכן j שעומד ב-n ועוד לא קיבל החלטה
-                target_agent = None
-                for j in range(num_agents):
-                    if current_positions[j] == n and next_positions[j] is None:
-                        target_agent = j
-                        break
-                
-                # אם יש שם מישהו, ננסה להזיז אותו (רקורסיה)
-                if target_agent is not None:
-                    if not pibt(target_agent):
-                        # אם הוא לא הצליח לזוז, אני לא יכול להיכנס לשם
-                        next_positions[i] = None
-                        occupied_now.remove(n)
-                        continue
-                
-                return True
-            return False
-
-        # הרצת ה-PIBT לכל הסוכנים לפי סדר העדיפויות
-        for agent_idx in priorities:
-            if next_positions[agent_idx] is None:
-                pibt(agent_idx)
-        
-        # עדכון המיקומים לסוף הצעד
-        current_positions = next_positions
-        trajectory.append(tuple(current_positions))
-
-    return trajectory
-
-# --- PART 3: FILE GENERATORS (MovingAI Format) ---
-
-def save_custom_instance(grid, starts_pos, goals_pos, map_name="custom_map"):
-    """
-    Saves the grid and scenario into .map and .scen files.
-    """
-    assets_dir = Path("assets")
-    assets_dir.mkdir(exist_ok=True)
-    
-    map_file = assets_dir / f"{map_name}.map"
-    scen_file = assets_dir / f"{map_name}.scen"
-    
-    height, width = grid.shape
-    with open(map_file, "w") as f:
-        f.write("type octile\n")
-        f.write(f"height {height}\n")
-        f.write(f"width {width}\n")
-        f.write("map\n")
-        for y in range(height):
-            row = "".join(["." if cell else "T" for cell in grid[y]])
-            f.write(f"{row}\n")
-            
-    with open(scen_file, "w") as f:
-        f.write("version 1\n")
-        for i in range(len(starts_pos)):
-            sy, sx = starts_pos[i]
-            gy, gx = goals_pos[i]
-            line = f"0\t{map_name}.map\t{width}\t{height}\t{sx}\t{sy}\t{gx}\t{gy}\t0.0\n"
-            f.write(line)
-            
-    print(f"Files saved: {map_file} and {scen_file}")
-    return map_file, scen_file
-
-# --- PART 4: FULL AUTOMATED PIPELINE ---
-
-def generate_full_experiment_instance(num_agents=400, steps=10000, map_name="random-32-32-10"):
-    """
-    Main pipeline: Manages map reuse, agent count constraints, and trajectory generation.
-    """
-    assets_dir = Path("assets")
-    assets_dir.mkdir(exist_ok=True)
-    
-    map_path = assets_dir / f"{map_name}.map"
-    scen_path = assets_dir / f"{map_name}.scen"
-    
-    # Decision logic for existing files
-    if map_path.exists() and scen_path.exists():
-        print(f"\n[!] Instance files for '{map_name}' already exist.")
-        choice = input("Enter '1' to generate NEW map, or '2' to keep map and generate ONLY new trajectory: ")
-    else:
-        choice = '1'
-
-    if choice == '1':
-        # Logic for creating a brand new random world
-        print(f"Generating new random map and scenario...")
-        h, w = 32, 32
-        grid = np.ones((h, w), dtype=bool)
-        for y in range(h):
-            for x in range(w):
-                if random.random() < 0.10: # 10% obstacle density
-                    grid[y, x] = False
-        
-        passable_indices = np.argwhere(grid == True)
-        passable_tuples = [tuple(p) for p in passable_indices]
-        
-        if len(passable_tuples) < num_agents * 2:
-            return generate_full_experiment_instance(num_agents, steps, map_name)
-
-        points = random.sample(passable_tuples, num_agents * 2)
-        starts_pos = points[:num_agents]
-        goals_pos = points[num_agents:]
-        
-        save_custom_instance(grid, starts_pos, goals_pos, map_name)
-    
-    # Reload files using the specified num_agents limit
-    grid_loaded = get_grid(map_path)
-    
-    # Crucial Change: We no longer count all lines in the file. 
-    # get_scenario will naturally take only the first 'num_agents' lines.
-    print(f"Loading scenario for the first {num_agents} agents from the file.")
-    
-    try:
-        starts, initial_goals = get_scenario(scen_path, num_agents)
-    except Exception as e:
-        print(f"Error loading scenario: {e}")
-        print("Check if the .scen file has enough agents for your N request.")
-        return None
-    
-    # Generate the target movement trajectory
-    print(f"Generating {steps} steps for {num_agents} moving targets...")
-    trajectory = generate_moving_targets(grid_loaded, initial_goals, steps=steps)
-    
-    # Save the result to a pickle file
-    traj_path = assets_dir / f"{map_name}_trajectory.pkl"
-    with open(traj_path, "wb") as f:
-        pickle.dump(trajectory, f)
-        
-    print(f"Trajectory saved successfully to {traj_path}")
-    return grid_loaded, starts, trajectory
-
-# --- EXECUTION ---
-
-if __name__ == "__main__":
-    # Standard benchmark: using N=400 agents
-    grid, starts, trajectory = generate_full_experiment_instance(num_agents=400, map_name="random-32-32-10")
-    
-    print("\n--- Generation Success ---")
-    print(f"Grid Size: {grid.shape[0]}x{grid.shape[1]}")
-    print(f"Number of agents: {len(starts.positions)}")
-
-
-
-###################### naive_moving_target.py 5/5/26 ######################
-
-"""
-naive_moving_target.py
-======================
-Two naive baselines for the Moving Target Search (MTS) problem
-using pylacam (pycam) as the underlying MAPF planner.
-
-Problem definition:
-    - N agents, each paired 1-to-1 with a target.
-    - Targets move step-by-step along a pre-generated trajectory
-      (list of Config tuples of length T+1).
-    - Goal: route all agents to their current targets, updating as
-      targets move, without agent-agent collisions.
-
-Naive Solution 1 – "Add Targets Movement" (fast, lower quality):
-    Step 0: Run LaCAM normally from scen_starts → trajectory[0].   (same as regular LaCAM)
-    Then for each target step G=trajectory[t] → G'=trajectory[t+1]:
-        - Targets moved. Run LaCAM from current agent positions to G'.
-        - Reuse the SAME planner object (search state carries over).
-        - Concatenate the new path segment.
-    Cheap because the planner reuses its internal search tree.
-
-Naive Solution 2 – "Re-plan" (slow, higher quality):
-    Step 0: Run LaCAM normally from scen_starts → trajectory[0].   (same as regular LaCAM)
-    Then for each target step G=trajectory[t] → G'=trajectory[t+1]:
-        - Targets moved. Create a FRESH LaCAM planner and solve from scratch.
-        - No search state is reused.
-    Expensive but produces the best solution quality each step.
-"""
-
-import time
-import pickle
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional
-
-from pycam import LaCAM, get_grid, get_scenario
-from pycam.mapf_utils import Config
-
-
-# ---------------------------------------------------------------------------
-# Data structures
-# ---------------------------------------------------------------------------
 
 @dataclass
-class MTSResult:
-    """Holds the full output of a moving-target search run."""
+class LowLevelNode:
+    who: list[int] = field(default_factory=lambda: []) # List of agents who have already received a location in this step.
+    where: list[Coord] = field(default_factory=lambda: []) # The locations they were given.
+    depth: int = 0 # How many agents have been processed so far.
 
-    algorithm: str
-    solution: list                  # Full concatenated path: list of position-tuples per timestep
-    segment_solutions: list         # Raw LaCAM solution per segment
-    segment_times_ms: list[float]   # Wall-clock time (ms) per LaCAM call
-    total_time_ms: float
-    num_target_steps: int           # How many G→G' transitions were solved
-    num_lacam_calls: int            # Total number of LaCAM invocations
-    failed_steps: list[int]         # Step indices where LaCAM found no solution
-
-    @property
-    def total_path_length(self) -> int:
-        return len(self.solution)
-
-    def summary(self) -> str:
-        lines = [
-            f"=== {self.algorithm.upper()} Result ===",
-            f"  Target steps solved : {self.num_target_steps}",
-            f"  LaCAM calls         : {self.num_lacam_calls}",
-            f"  Failed steps        : {len(self.failed_steps)} {self.failed_steps}",
-            f"  Total path length   : {self.total_path_length} timesteps",
-            f"  Total time          : {self.total_time_ms:.1f} ms",
-            f"  Avg time / call     : {self.total_time_ms / max(self.num_lacam_calls, 1):.1f} ms",
-        ]
-        return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _config_to_tuples(config: Config) -> tuple:
-    """Convert a pycam Config to a plain tuple of (y, x) pairs."""
-    return tuple(config.positions)
-
-
-def _tuples_to_config(positions) -> Config:
-    """Wrap a list/tuple of (y, x) positions back into a Config."""
-    return Config(list(positions))
-
-
-def _solution_to_position_list(solution) -> list:
-    """Convert a LaCAM solution (list of Config) to a list of position-tuples."""
-    if solution is None:
-        return []
-    return [_config_to_tuples(cfg) for cfg in solution]
-
-
-def _run_lacam(planner, grid, starts, goals, time_limit_ms, seed, flg_star, verbose):
-    """Single LaCAM call, returns (solution, elapsed_ms)."""
-    t0 = time.perf_counter()
-    solution = planner.solve(
-        grid=grid,
-        starts=starts,
-        goals=goals,
-        seed=seed,
-        time_limit_ms=time_limit_ms,
-        flg_star=flg_star,
-        verbose=verbose,
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000
-    return solution, elapsed_ms
-
-
-def _append_segment(full_path, seg_positions):
-    """
-    Append a new segment to the full path.
-    Skips the first config of the segment if full_path is non-empty,
-    because it duplicates the last config already in full_path.
-    """
-    if full_path:
-        seg_positions = seg_positions[1:]
-    full_path.extend(seg_positions)
-
-
-# ---------------------------------------------------------------------------
-# Shared initial solve (Step 0) — identical for both naive algorithms
-# ---------------------------------------------------------------------------
-
-def _initial_solve(planner, grid, starts, trajectory, time_limit_ms, seed, flg_star, verbose):
-    """
-    Step 0: plain LaCAM from scen_starts → trajectory[0].
-    This is exactly regular LaCAM — no modification at all.
-    Returns (full_path, current_starts, success).
-    """
-    initial_goals = _tuples_to_config(trajectory[0])
-
-    if verbose >= 1:
-        print("[step 0] Initial solve: agent starts → trajectory[0] (regular LaCAM)")
-
-    solution, elapsed_ms = _run_lacam(
-        planner, grid, starts, initial_goals,
-        time_limit_ms, seed, flg_star, verbose
-    )
-
-    if solution is None or len(solution) == 0:
-        if verbose >= 1:
-            print(f"[step 0] FAILED — LaCAM could not reach initial target positions. ({elapsed_ms:.0f}ms)")
-        return [], starts, False
-
-    seg_positions = _solution_to_position_list(solution)
-    full_path = []
-    _append_segment(full_path, seg_positions)
-    current_starts = _tuples_to_config(seg_positions[-1])
-
-    if verbose >= 1:
-        print(f"[step 0] OK — agents reached trajectory[0] in {len(seg_positions)} steps ({elapsed_ms:.0f}ms)\n")
-
-    return full_path, current_starts, True
-
-
-# ---------------------------------------------------------------------------
-# Naive Algorithm 1 – Add Targets Movement (reuse planner)
-# ---------------------------------------------------------------------------
-
-def naive1_add_targets_movement(
-    grid,
-    starts: Config,
-    trajectory: list,
-    *,
-    time_limit_ms: int = 5000,
-    seed: int = 0,
-    flg_star: bool = True,
-    verbose: int = 1,
-) -> MTSResult:
-    """
-    Naive 1: one planner instance for the entire run.
-
-    Step 0 (outside loop): scen_starts → trajectory[0]   — plain LaCAM
-    Loop t=0..N-1:         current_pos → trajectory[t+1] — same planner reused
-    """
-    total_start = time.perf_counter()
-    segment_solutions = []
-    segment_times_ms = []
-    failed_steps = []
-
-    # One planner for the entire run
-    planner = LaCAM()
-
-    # ----------------------------------------------------------------
-    # Step 0: initial solve — identical to regular LaCAM
-    # ----------------------------------------------------------------
-    full_path, current_starts, ok = _initial_solve(
-        planner, grid, starts, trajectory,
-        time_limit_ms, seed, flg_star, verbose
-    )
-    if not ok:
-        total_time_ms = (time.perf_counter() - total_start) * 1000
-        return MTSResult(
-            algorithm="naive1", solution=[], segment_solutions=[],
-            segment_times_ms=[], total_time_ms=total_time_ms,
-            num_target_steps=0, num_lacam_calls=1, failed_steps=[-1],
+    # creates a continuation state where another agent has received a location.
+    def get_child(self, who: int, where: Coord) -> LowLevelNode:
+        return LowLevelNode(
+            who=self.who + [who],
+            where=self.where + [where],
+            depth=self.depth + 1,
         )
 
-    num_steps = len(trajectory) - 1   # number of G→G' transitions
 
-    # ----------------------------------------------------------------
-    # Loop: targets move G → G', agents chase with SAME planner
-    # ----------------------------------------------------------------
-    for t in range(num_steps):
-        goals_t = _tuples_to_config(trajectory[t + 1])
+@dataclass
+class HighLevelNode:
+    Q: Config
+    order: list[int]
+    parent: HighLevelNode | None = None
+    tree: deque[LowLevelNode] = field(default_factory=lambda: deque([LowLevelNode()]))
+    g: int = 0
+    h: int = 0
+    f: int = field(init=False)
+    neighbors: set[HighLevelNode] = field(default_factory=lambda: set())
 
-        # Same planner object — internal search tree carries over
-        solution, elapsed_ms = _run_lacam(
-            planner, grid, current_starts, goals_t,
-            time_limit_ms, seed, flg_star, verbose
-        )
-        segment_times_ms.append(elapsed_ms)
+    # --- Incremental timestamps ---
+    # Last timestep this node was popped and processed (prevents re-expansion within same t).
+    expand_timestamp: int = -1
+    # Last timestep h was computed (triggers lazy h refresh when goals move).
+    h_timestamp: int = -1
 
-        if solution is None or len(solution) == 0:
-            failed_steps.append(t)
-            segment_solutions.append(None)
-            if verbose >= 1:
-                print(f"[naive1] Step {t:>5}/{num_steps}: FAILED ({elapsed_ms:.0f}ms). Agents stay put.")
-            continue
+    def __post_init__(self) -> None:
+        self.f = self.g + self.h
 
-        seg_positions = _solution_to_position_list(solution)
-        segment_solutions.append(solution)
-        _append_segment(full_path, seg_positions)
-        current_starts = _tuples_to_config(seg_positions[-1])
+    def __eq__(self, other) -> bool:
+        if isinstance(other, HighLevelNode):
+            return self.Q == other.Q
+        return False
 
-        if verbose >= 1:
-            print(
-                f"[naive1] Step {t:>5}/{num_steps}: "
-                f"seg_len={len(seg_positions):>4}  "
-                f"time={elapsed_ms:>7.1f}ms"
+    def __hash__(self) -> int:
+        return self.Q.__hash__()
+
+
+class IncrementalLaCAM:
+    """
+    Incremental LaCAM* for the Moving Target Search (MTS) problem.
+
+    Two core mechanisms allow the search to resume across timesteps rather
+    than restarting from scratch:
+
+    1. Lazy h-value refresh (goal movement adaptation):
+       When targets move, dist_tables are rebuilt for new goals but node
+       h-values are NOT recomputed upfront.  Instead, each node carries an
+       h_timestamp.  When a node is popped from OPEN, if h_timestamp <
+       current_t the h-value is recomputed on the spot and f is updated.
+
+    2. Root shift + Dijkstra re-rooting (agent movement adaptation):
+       After agents take one step their new positions become the new search
+       root.  The node for new_starts is located (or created) in EXPLORED,
+       its g is set to 0 and parent to None, and a Dijkstra propagation
+       updates g/f/parent for all reachable neighbours in the existing
+       search graph.  OPEN is NOT cleared — remaining nodes from the
+       previous search continue to be explored.
+
+    An expand_timestamp on each node prevents the same node from being
+    expanded more than once per timestep even when it appears multiple
+    times in OPEN.
+    """
+
+    def __init__(self) -> None:
+        # Persistent across all timesteps.
+        self.OPEN: deque[HighLevelNode] = deque([])
+        self.EXPLORED: dict[Config, HighLevelNode] = {}
+
+        self.num_agents: int = 0
+        self.grid: Grid = None
+        self.goals: Config = None
+        self.deadline: Deadline = None
+        self.flg_star: bool = True
+        self.rng: np.random.Generator = None
+        self.verbose: int = 1
+        self.dist_tables: list[DistTable] = []
+        self.pibt: PIBT = None
+        self.current_t: int = -1
+        self._initialized: bool = False
+
+    # ------------------------------------------------------------------
+    # Public entry point
+    # ------------------------------------------------------------------
+
+    def solve(
+        self,
+        grid: Grid,
+        starts: Config,
+        goals: Config,
+        timestep: int,
+        time_limit_ms: int = 3000,
+        flg_star: bool = True,
+        seed: int = 0,
+        verbose: int = 1,
+    ) -> Configs:
+        """
+        Called once per simulation timestep.  Returns a full path from
+        'starts' to current 'goals' (or the best found within the time
+        budget), then suspends so the next call can resume from here.
+        """
+        self.num_agents = len(starts)
+        self.grid = grid
+        self.goals = goals
+        self.deadline = Deadline(time_limit_ms)
+        self.flg_star = flg_star
+        self.verbose = verbose
+        self.current_t = timestep
+
+        if not self._initialized:
+            self.rng = np.random.default_rng(seed=seed)
+            self._initialized = True
+
+        self.info(1, f"--- [iLaCAM*] Timestep {timestep} ---")
+
+        # Step 1 — Rebuild distance tables for (possibly new) goal positions.
+        # This invalidates every node's h-value; lazy refresh handles the rest.
+        self.dist_tables = [DistTable(self.grid, g) for g in self.goals]
+        self.pibt = PIBT(self.dist_tables, self.goals)
+
+        # Step 2 — Root shift: make agents' current position the new root.
+        self._reroot(starts)
+
+        # Step 3 — Continue the search (OPEN was cleared).
+        return self._search_loop()
+
+    # ------------------------------------------------------------------
+    # Root-shift logic (agent movement adaptation)
+    # ------------------------------------------------------------------
+
+    def _reroot(self, new_starts: Config) -> None:
+        """
+        Move the search root to new_starts (agents' positions after one step).
+
+        * If new_starts is already in EXPLORED, reuse and reset that node.
+        * Otherwise, create a fresh node and register it.
+        * Set g=0, parent=None so costs are measured from the new start.
+        * Reset the constraint tree so the root is re-expanded from scratch.
+        * Propagate the cheaper g-costs through existing neighbour edges
+          (Dijkstra update) so the rest of the search graph stays consistent.
+        * Push the root to the front of OPEN so it is processed first.
+        """
+        # Our agents have taken a step and arrived at a new configuration (new_starts).
+        # The algorithm checks: Is this configuration already known to us and in memory (EXPLORED)?
+        if new_starts in self.EXPLORED:
+            N_root = self.EXPLORED[new_starts]
+            N_root.g = 0
+            N_root.parent = None
+            N_root.tree = deque([LowLevelNode()])
+            N_root.f = N_root.h  # h will be lazily refreshed when popped
+        else:
+            h = self.get_h_value(new_starts)
+            N_root = HighLevelNode(
+                Q=new_starts,
+                order=self.get_order(new_starts),
+                g=0,
+                h=h,
             )
+            N_root.h_timestamp = self.current_t
+            self.EXPLORED[new_starts] = N_root
 
-    total_time_ms = (time.perf_counter() - total_start) * 1000
-    return MTSResult(
-        algorithm="naive1",
-        solution=full_path,
-        segment_solutions=segment_solutions,
-        segment_times_ms=segment_times_ms,
-        total_time_ms=total_time_ms,
-        num_target_steps=num_steps,
-        num_lacam_calls=1 + len(segment_solutions),   # +1 for step 0
-        failed_steps=failed_steps,
-    )
+        # Dijkstra: propagate the g=0 re-rooting through the neighbour graph.
+        # Any node reachable via new_starts might now have a cheaper path.
+        frontier: deque[HighLevelNode] = deque([N_root])
+        while frontier:
+            N_from = frontier.popleft()
+            for N_to in N_from.neighbors:
+                new_g = N_from.g + self.get_edge_cost(N_from.Q, N_to.Q)
+                if new_g < N_to.g: # check Relaxation
+                    N_to.g = new_g
+                    N_to.f = N_to.g + N_to.h
+                    N_to.parent = N_from
+                    frontier.append(N_to)
 
+        # Clear stale nodes and re-seed from the new root.
+        # The incremental knowledge lives in EXPLORED + neighbors, not in OPEN.
+        # Keeping old nodes in OPEN causes the search to waste its entire time
+        # budget popping and discarding irrelevant nodes from previous timesteps.
+        self.OPEN = deque([N_root])
 
-# ---------------------------------------------------------------------------
-# Naive Algorithm 2 – Full Re-plan from scratch each step
-# ---------------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Main search loop
+    # ------------------------------------------------------------------
 
-def naive2_replan(
-    grid,
-    starts: Config,
-    trajectory: list,
-    *,
-    time_limit_ms: int = 5000,
-    seed: int = 0,
-    flg_star: bool = True,
-    verbose: int = 1,
-) -> MTSResult:
-    """
-    Naive 2: fresh planner for every step.
+    def _search_loop(self) -> Configs:
+        """
+        Incremental high-level search.  Continues from wherever OPEN was
+        left at the end of the previous timestep.
+        """
+        N_goal: HighLevelNode | None = None
 
-    Step 0 (outside loop): scen_starts → trajectory[0]   — plain LaCAM
-    Loop t=0..N-1:         current_pos → trajectory[t+1] — NEW planner each time
-    """
-    total_start = time.perf_counter()
-    segment_solutions = []
-    segment_times_ms = []
-    failed_steps = []
+        while self.OPEN and not self.deadline.is_expired:
+            N: HighLevelNode = self.OPEN[0] #The front is the most urgently added node.
 
-    # Step 0 uses a fresh planner
-    planner = LaCAM()
+            # --- Timestep-based node expansion management ---
+            # Check if this is the first time we encounter this node in the current timestep 't'.
+            if N.expand_timestamp < self.current_t:
+                # Update the timestamp to mark this node as processed in the current 't'.
+                N.expand_timestamp = self.current_t
+                
+                N.tree = deque([LowLevelNode()])
 
-    # ----------------------------------------------------------------
-    # Step 0: initial solve — identical to regular LaCAM
-    # ----------------------------------------------------------------
-    full_path, current_starts, ok = _initial_solve(
-        planner, grid, starts, trajectory,
-        time_limit_ms, seed, flg_star, verbose
-    )
-    if not ok:
-        total_time_ms = (time.perf_counter() - total_start) * 1000
-        return MTSResult(
-            algorithm="naive2", solution=[], segment_solutions=[],
-            segment_times_ms=[], total_time_ms=total_time_ms,
-            num_target_steps=0, num_lacam_calls=1, failed_steps=[-1],
-        )
+            # --- Goal-movement adaptation ---
+            # Lazily refresh stale h-values now that goals may have moved.
+            if N.h_timestamp < self.current_t:
+                N.h = self.get_h_value(N.Q)
+                N.h_timestamp = self.current_t
+                N.f = N.g + N.h
 
-    num_steps = len(trajectory) - 1
+            # Goal check (against updated self.goals).
+            if N_goal is None and N.Q == self.goals:
+                N_goal = N
+                self.info(1, f"Solution found, cost={N_goal.g}")
+                if not self.flg_star:
+                    break
 
-    # ----------------------------------------------------------------
-    # Loop: targets move G → G', agents re-plan with FRESH planner
-    # ----------------------------------------------------------------
-    for t in range(num_steps):
-        goals_t = _tuples_to_config(trajectory[t + 1])
+            # Lower-bound pruning.
+            if N_goal is not None and N_goal.g <= N.f:
+                self.OPEN.popleft()
+                continue
 
-        # Fresh planner every step — zero search state reused
-        planner = LaCAM()
+            # Low-level search exhausted for this node.
+            if len(N.tree) == 0:
+                self.OPEN.popleft()
+                continue
 
-        solution, elapsed_ms = _run_lacam(
-            planner, grid, current_starts, goals_t,
-            time_limit_ms, seed, flg_star, verbose
-        )
-        segment_times_ms.append(elapsed_ms)
+            # Low-level search: expand one constraint node.
+            C: LowLevelNode = N.tree.popleft()
+            if C.depth < self.num_agents:
+                i = N.order[C.depth]
+                v = N.Q[i]
+                cands = [v] + get_neighbors(self.grid, v)
+                self.rng.shuffle(cands)
+                for u in cands:
+                    N.tree.append(C.get_child(i, u))
 
-        if solution is None or len(solution) == 0:
-            failed_steps.append(t)
-            segment_solutions.append(None)
-            if verbose >= 1:
-                print(f"[naive2] Step {t:>5}/{num_steps}: FAILED ({elapsed_ms:.0f}ms). Agents stay put.")
-            continue
+            # Generate the next joint configuration via PIBT.
+            Q_to = self.configuration_generator(N, C)
+            if Q_to is None:
+                continue
 
-        seg_positions = _solution_to_position_list(solution)
-        segment_solutions.append(solution)
-        _append_segment(full_path, seg_positions)
-        current_starts = _tuples_to_config(seg_positions[-1])
+            if Q_to in self.EXPLORED:
+                # Known configuration — link and run Dijkstra cost update.
+                N_known = self.EXPLORED[Q_to]
+                N.neighbors.add(N_known)
+                self.OPEN.appendleft(N_known)
 
-        if verbose >= 1:
-            print(
-                f"[naive2] Step {t:>5}/{num_steps}: "
-                f"seg_len={len(seg_positions):>4}  "
-                f"time={elapsed_ms:>7.1f}ms"
-            )
+                D: deque[HighLevelNode] = deque([N])
+                while D and self.flg_star:
+                    N_from = D.popleft()
+                    for N_to in N_from.neighbors:
+                        g = N_from.g + self.get_edge_cost(N_from.Q, N_to.Q)
+                        if g < N_to.g:
+                            if N_goal is not None and N_to is N_goal:
+                                self.info(2, f"Cost update: {N_goal.g:4d} -> {g:4d}")
+                            N_to.g = g
+                            N_to.f = N_to.g + N_to.h
+                            N_to.parent = N_from
+                            D.append(N_to)
+                            if N_goal is not None and N_to.f < N_goal.g:
+                                self.OPEN.appendleft(N_to)
+            else:
+                # New configuration — create node and add to the search graph.
+                N_new = HighLevelNode(
+                    Q=Q_to,
+                    parent=N,
+                    order=self.get_order(Q_to),
+                    g=N.g + self.get_edge_cost(N.Q, Q_to),
+                    h=self.get_h_value(Q_to),
+                )
+                N_new.h_timestamp = self.current_t
+                N.neighbors.add(N_new)
+                self.OPEN.appendleft(N_new)
+                self.EXPLORED[Q_to] = N_new
 
-    total_time_ms = (time.perf_counter() - total_start) * 1000
-    return MTSResult(
-        algorithm="naive2",
-        solution=full_path,
-        segment_solutions=segment_solutions,
-        segment_times_ms=segment_times_ms,
-        total_time_ms=total_time_ms,
-        num_target_steps=num_steps,
-        num_lacam_calls=1 + len(segment_solutions),   # +1 for step 0
-        failed_steps=failed_steps,
-    )
+        # Log outcome.
+        if N_goal is not None and not self.OPEN:
+            self.info(1, f"Optimal solution, cost={N_goal.g}")
+        elif N_goal is not None:
+            self.info(1, f"Suboptimal solution, cost={N_goal.g}")
+        elif not self.OPEN:
+            self.info(1, "Unsolvable instance")
+        else:
+            self.info(1, "Timeout — returning best solution found")
 
+        return self.backtrack(N_goal)
 
-# ---------------------------------------------------------------------------
-# Comparison runner
-# ---------------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Helpers (identical interface to LaCAM)
+    # ------------------------------------------------------------------
 
-def run_comparison(
-    grid,
-    starts: Config,
-    trajectory: list,
-    *,
-    max_steps: Optional[int] = None,
-    time_limit_ms: int = 5000,
-    seed: int = 0,
-    flg_star: bool = True,
-    verbose: int = 1,
-) -> tuple[MTSResult, MTSResult]:
+    @staticmethod
+    def backtrack(_N: HighLevelNode | None) -> Configs:
+        configs: Configs = []
+        N = _N
+        while N is not None:
+            configs.append(N.Q)
+            N = N.parent
+        configs.reverse()
+        return configs
 
-    traj = trajectory[:max_steps + 1] if max_steps else trajectory
+    def get_edge_cost(self, Q_from: Config, Q_to: Config) -> int:
+        cost = 0
+        for i in range(self.num_agents):
+            if not (self.goals[i] == Q_from[i] == Q_to[i]):
+                cost += 1
+        return cost
 
-    print(f"\nRunning Naive 1 (add targets movement) for {len(traj)-1} steps...")
-    r1 = naive1_add_targets_movement(
-        grid, starts, traj,
-        time_limit_ms=time_limit_ms, seed=seed,
-        flg_star=flg_star, verbose=verbose,
-    )
+    def get_h_value(self, Q: Config) -> int:
+        cost = 0
+        for agent_idx, loc in enumerate(Q):
+            c = self.dist_tables[agent_idx].get(loc)
+            if c is None:
+                return np.iinfo(np.int32).max
+            cost += c
+        return cost
 
-    print(f"\nRunning Naive 2 (re-plan) for {len(traj)-1} steps...")
-    r2 = naive2_replan(
-        grid, starts, traj,
-        time_limit_ms=time_limit_ms, seed=seed,
-        flg_star=flg_star, verbose=verbose,
-    )
+    def get_order(self, Q: Config) -> list[int]:
+        order = list(range(self.num_agents))
+        self.rng.shuffle(order)
+        order.sort(key=lambda i: self.dist_tables[i].get(Q[i]), reverse=True)
+        return order
 
-    print("\n" + "=" * 50)
-    print(r1.summary())
-    print()
-    print(r2.summary())
-    print("=" * 50)
-    if r1.total_path_length > 0 and r2.total_path_length > 0:
-        print(f"\nSpeed-up  (naive1 vs naive2): {r2.total_time_ms / max(r1.total_time_ms, 1e-9):.2f}x faster")
-        print(f"Path-len  (naive1 vs naive2): {r1.total_path_length / max(r2.total_path_length, 1):.2f}x longer")
+    def configuration_generator(self, N: HighLevelNode, C: LowLevelNode) -> Config | None:
+        Q_to = Config([self.pibt.NIL_COORD for _ in range(self.num_agents)])
+        for k in range(C.depth):
+            Q_to[C.who[k]] = C.where[k]
+        success = self.pibt.step(N.Q, Q_to, N.order)
+        return Q_to if success else None
 
-    return r1, r2
-
-
-# ---------------------------------------------------------------------------
-# Persistence helpers
-# ---------------------------------------------------------------------------
-
-def save_result(result: MTSResult, path: Path) -> None:
-    with open(path, "wb") as f:
-        pickle.dump(result, f)
-    print(f"Result saved to {path}")
-
-
-def load_result(path: Path) -> MTSResult:
-    with open(path, "rb") as f:
-        return pickle.load(f)
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    ASSETS = Path("assets")
-    MAP_NAME = "random-32-32-10"
-
-    grid = get_grid(ASSETS / f"{MAP_NAME}.map")
-    starts, initial_goals = get_scenario(ASSETS / f"{MAP_NAME}.scen", 400)
-
-    with open(ASSETS / f"{MAP_NAME}_trajectory.pkl", "rb") as f:
-        trajectory = pickle.load(f)
-
-    print(f"Loaded trajectory with {len(trajectory)} configs ({len(trajectory)-1} steps).")
-    print(f"Number of agents : {len(starts.positions)}")
-
-    # Sanity check
-    print("\n--- Sanity Check ---")
-    print(f"trajectory[0]  : {trajectory[0]}")
-    print(f"initial_goals  : {tuple(initial_goals.positions)}")
-    assert set(trajectory[0]) == set(tuple(p) for p in initial_goals.positions), \
-        "MISMATCH: trajectory was generated with different goals than current .scen file!"
-    print("OK — trajectory and scenario are consistent.\n")
-
-    r1, r2 = run_comparison(
-        grid,
-        starts,          # real agent starting positions from .scen
-        trajectory,      # pre-generated target trajectory
-        max_steps=20,
-        time_limit_ms=5000,
-        verbose=1,
-    )
+    def info(self, level: int, msg: str) -> None:
+        if self.verbose < level:
+            return
+        logger.debug(f"{int(self.deadline.elapsed):4d}ms  {msg}")

@@ -62,6 +62,7 @@ class LaCAM:
         flg_star: bool = True,
         seed: int = 0,
         verbose: int = 1,
+        vanish_at_goal: bool = True,
     ) -> Configs:
         # set problem
         self.num_agents: int = len(starts)
@@ -75,6 +76,7 @@ class LaCAM:
         self.flg_star: bool = flg_star
         self.rng: np.random.Generator = np.random.default_rng(seed=seed)
         self.verbose = verbose
+        self.vanish_at_goal: bool = vanish_at_goal
         return self._solve()
 
     def _solve(self) -> Configs:
@@ -84,7 +86,7 @@ class LaCAM:
         self.dist_tables = [DistTable(self.grid, g) for g in self.goals]
 
         # set PIBT
-        self.pibt = PIBT(self.dist_tables, self.goals)
+        self.pibt = PIBT(self.dist_tables, self.goals, vanish_at_goal=self.vanish_at_goal)
 
         # set search scheme
         OPEN: deque[HighLevelNode] = deque([])

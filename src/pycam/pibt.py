@@ -10,11 +10,21 @@ from .mapf_utils import Config, Coord, get_neighbors
 
 
 class PIBT:
-    def __init__(self, dist_tables: list[DistTable], goals: Config, seed: int = 0) -> None:
+    def __init__(
+        self,
+        dist_tables: list[DistTable],
+        goals: Config,
+        seed: int = 0,
+        vanish_at_goal: bool = True,
+    ) -> None:
         self.N = len(dist_tables)
         assert self.N > 0
         self.dist_tables = dist_tables
         self.goals = goals #Added
+        # True : an agent that reached its goal vanishes from the next step on
+        #        (valid only when reaching the goal is a real capture).
+        # False: classic MAPF - an agent at its goal keeps occupying its cell.
+        self.vanish_at_goal = vanish_at_goal
         self.grid = self.dist_tables[0].grid
 
         # cache
@@ -31,7 +41,7 @@ class PIBT:
         #Added
         # If the agent is already at its goal, it has "vanished".
         # We return True so PIBT continues, but we don't mark any occupancy.
-        if Q_from[i] == self.goals[i]:
+        if self.vanish_at_goal and Q_from[i] == self.goals[i]:
             Q_to[i] = Q_from[i]
             return True
 
@@ -54,15 +64,13 @@ class PIBT:
             if j != self.NIL and Q_to[j] == Q_from[i]:
                 continue
 
-            # reserve next location - agent i write himself as transfer to v 
+            # reserve next location - agent i write himself as transfer to v
+            # Note: this is reserved also when v is agent i's goal. The agent is
+            # still physically on v at the arrival step (no one else may enter v
+            # or swap with it then); it vanishes only from the NEXT step on,
+            # when Q_from[i] == goal (handled at the top of this function).
             Q_to[i] = v
-            # Added
-            # If the chosen vertex is the agent's goal, it vanishes.
-            # We do NOT mark occupied_nxt, making this cell a free passage for others.
-            if v == self.goals[i]:
-                pass 
-            else:
-                self.occupied_nxt[v] = i
+            self.occupied_nxt[v] = i
 
             # priority inheritance (j != i due to the second condition)
             if (
@@ -70,9 +78,11 @@ class PIBT:
                 and (Q_to[j] == self.NIL_COORD) # j not decided yet how to move on next step
                 and (not self.funcPIBT(Q_from, Q_to, j)) # The recursive call to agent j failed. That is, agent j tried to find another cell to move to (to free up $v$ for agent i), but found that all of its neighbors were occupied or blocked.
             ):
-                # Added
-                # If recursion fails, we free the cell, but only if we actually reserved it.
-                if v != self.goals[i]:
+                # recursion failed: free the cell again, but only if it is still
+                # agent i's reservation. A failed j stays on v and has just reserved
+                # it for itself (occupied_nxt[v] = j); clearing that would let a
+                # third agent move onto j -> vertex collision.
+                if self.occupied_nxt[v] == i:
                     self.occupied_nxt[v] = self.NIL
                 continue
 
@@ -80,8 +90,8 @@ class PIBT:
 
         Q_to[i] = Q_from[i]
         #Added
-        # Only reserve the current cell if the agent hasn't reached its goal yet.
-        if Q_from[i] != self.goals[i]:
+        # Only reserve the current cell if the agent hasn't vanished at its goal.
+        if not (self.vanish_at_goal and Q_from[i] == self.goals[i]):
             self.occupied_nxt[Q_from[i]] = i
         return False
 
@@ -95,15 +105,17 @@ class PIBT:
 
         # setup
         for i, (v_i_from, v_i_to) in enumerate(zip(Q_from, Q_to)):
+            vanished = self.vanish_at_goal and v_i_from == self.goals[i]
             #Added- agent catch his goal - not occupied the current index
-            if v_i_from == self.goals[i]:
-                self.occupied_now[v_i_from] = self.NIL 
+            if vanished:
+                self.occupied_now[v_i_from] = self.NIL
             else:
                 self.occupied_now[v_i_from] = i
 
             if v_i_to != self.NIL_COORD:
-                #Added- agent catch his goal - not occupied the next index
-                if v_i_to == self.goals[i]:
+                # an agent that already vanished (Q_from at its goal) stays there
+                # without occupying anything
+                if vanished and v_i_to == v_i_from:
                     continue
 
                 #  check vertex collision
